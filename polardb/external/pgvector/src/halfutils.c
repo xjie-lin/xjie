@@ -44,38 +44,81 @@ HalfvecL2SquaredDistanceDefault(int dim, half * ax, half * bx)
 TARGET_F16C static float
 HalfvecL2SquaredDistanceF16c(int dim, half * ax, half * bx)
 {
+    float           distance;
+    int                     i;
+    float           s[8];
+    int                     count = (dim / 8) * 8;
+    __m256          dist = _mm256_setzero_ps();
+
+    /* ============ 修改开始 ============ */
+    /* 针对200维优化 - 循环展开 */
     if (dim == 200) {
-        return HalfvecL2SquaredDistanceF16c_200d(ax, bx);
+        /* 声明所有变量在开头（C90要求） */
+        __m128i axi, bxi;
+        __m256 axs, bxs, diff;
+        
+        /* 一次处理32个，减少循环开销 */
+        for (i = 0; i < count; i += 32)
+        {
+            /* 第1组8个 */
+            axi = _mm_loadu_si128((__m128i *) (ax + i));
+            bxi = _mm_loadu_si128((__m128i *) (bx + i));
+            axs = _mm256_cvtph_ps(axi);
+            bxs = _mm256_cvtph_ps(bxi);
+            diff = _mm256_sub_ps(axs, bxs);
+            dist = _mm256_fmadd_ps(diff, diff, dist);
+            
+            /* 第2组8个 */
+            axi = _mm_loadu_si128((__m128i *) (ax + i + 8));
+            bxi = _mm_loadu_si128((__m128i *) (bx + i + 8));
+            axs = _mm256_cvtph_ps(axi);
+            bxs = _mm256_cvtph_ps(bxi);
+            diff = _mm256_sub_ps(axs, bxs);
+            dist = _mm256_fmadd_ps(diff, diff, dist);
+            
+            /* 第3组8个 */
+            axi = _mm_loadu_si128((__m128i *) (ax + i + 16));
+            bxi = _mm_loadu_si128((__m128i *) (bx + i + 16));
+            axs = _mm256_cvtph_ps(axi);
+            bxs = _mm256_cvtph_ps(bxi);
+            diff = _mm256_sub_ps(axs, bxs);
+            dist = _mm256_fmadd_ps(diff, diff, dist);
+            
+            /* 第4组8个 */
+            axi = _mm_loadu_si128((__m128i *) (ax + i + 24));
+            bxi = _mm_loadu_si128((__m128i *) (bx + i + 24));
+            axs = _mm256_cvtph_ps(axi);
+            bxs = _mm256_cvtph_ps(bxi);
+            diff = _mm256_sub_ps(axs, bxs);
+            dist = _mm256_fmadd_ps(diff, diff, dist);
+        }
+    } else {
+        /* 其他维度用原逻辑 */
+        for (i = 0; i < count; i += 8)
+        {
+            __m128i         axi = _mm_loadu_si128((__m128i *) (ax + i));
+            __m128i         bxi = _mm_loadu_si128((__m128i *) (bx + i));
+            __m256          axs = _mm256_cvtph_ps(axi);
+            __m256          bxs = _mm256_cvtph_ps(bxi);
+            __m256          diff = _mm256_sub_ps(axs, bxs);
+
+            dist = _mm256_fmadd_ps(diff, diff, dist);
+        }
     }
-	float		distance;
-	int			i;
-	float		s[8];
-	int			count = (dim / 8) * 8;
-	__m256		dist = _mm256_setzero_ps();
+    /* ============ 修改结束 ============ */
 
-	for (i = 0; i < count; i += 8)
-	{
-		__m128i		axi = _mm_loadu_si128((__m128i *) (ax + i));
-		__m128i		bxi = _mm_loadu_si128((__m128i *) (bx + i));
-		__m256		axs = _mm256_cvtph_ps(axi);
-		__m256		bxs = _mm256_cvtph_ps(bxi);
-		__m256		diff = _mm256_sub_ps(axs, bxs);
+    _mm256_storeu_ps(s, dist);
 
-		dist = _mm256_fmadd_ps(diff, diff, dist);
-	}
+    distance = s[0] + s[1] + s[2] + s[3] + s[4] + s[5] + s[6] + s[7];
 
-	_mm256_storeu_ps(s, dist);
+    for (; i < dim; i++)
+    {
+        float           diff = HalfToFloat4(ax[i]) - HalfToFloat4(bx[i]);
 
-	distance = s[0] + s[1] + s[2] + s[3] + s[4] + s[5] + s[6] + s[7];
+        distance += diff * diff;
+    }
 
-	for (; i < dim; i++)
-	{
-		float		diff = HalfToFloat4(ax[i]) - HalfToFloat4(bx[i]);
-
-		distance += diff * diff;
-	}
-
-	return distance;
+    return distance;
 }
 #endif
 
@@ -298,64 +341,4 @@ HalfvecInit(void)
 		HalfvecL1Distance = HalfvecL1DistanceF16c;
 	}
 #endif
-}
-
-/* 200维特化版本 - 添加在文件末尾 */
-TARGET_F16C static float
-HalfvecL2SquaredDistanceF16c_200d(half * ax, half * bx)
-{
-    __m256          dist[3] = {_mm256_setzero_ps(),
-                               _mm256_setzero_ps(),
-                               _mm256_setzero_ps()};
-    int                     i;
-    
-    /* 一次处理24个维度（3组8个） */
-    for (i = 0; i < 192; i += 24)
-    {
-        /* 第1组8个 */
-        __m128i axi1 = _mm_loadu_si128((__m128i *) (ax + i));
-        __m128i bxi1 = _mm_loadu_si128((__m128i *) (bx + i));
-        __m256  axs1 = _mm256_cvtph_ps(axi1);
-        __m256  bxs1 = _mm256_cvtph_ps(bxi1);
-        __m256  diff1 = _mm256_sub_ps(axs1, bxs1);
-        dist[0] = _mm256_fmadd_ps(diff1, diff1, dist[0]);
-        
-        /* 第2组8个 */
-        __m128i axi2 = _mm_loadu_si128((__m128i *) (ax + i + 8));
-        __m128i bxi2 = _mm_loadu_si128((__m128i *) (bx + i + 8));
-        __m256  axs2 = _mm256_cvtph_ps(axi2);
-        __m256  bxs2 = _mm256_cvtph_ps(bxi2);
-        __m256  diff2 = _mm256_sub_ps(axs2, bxs2);
-        dist[1] = _mm256_fmadd_ps(diff2, diff2, dist[1]);
-        
-        /* 第3组8个 */
-        __m128i axi3 = _mm_loadu_si128((__m128i *) (ax + i + 16));
-        __m128i bxi3 = _mm_loadu_si128((__m128i *) (bx + i + 16));
-        __m256  axs3 = _mm256_cvtph_ps(axi3);
-        __m256  bxs3 = _mm256_cvtph_ps(bxi3);
-        __m256  diff3 = _mm256_sub_ps(axs3, bxs3);
-        dist[2] = _mm256_fmadd_ps(diff3, diff3, dist[2]);
-    }
-    
-    /* 合并累加器 */
-    dist[0] = _mm256_add_ps(dist[0], dist[1]);
-    dist[0] = _mm256_add_ps(dist[0], dist[2]);
-    
-    /* 水平求和 */
-    __m128 sum_lo = _mm256_extractf128_ps(dist[0], 0);
-    __m128 sum_hi = _mm256_extractf128_ps(dist[0], 1);
-    __m128 sum128 = _mm_add_ps(sum_lo, sum_hi);
-    sum128 = _mm_hadd_ps(sum128, sum128);
-    sum128 = _mm_hadd_ps(sum128, sum128);
-    
-    float distance = _mm_cvtss_f32(sum128);
-    
-    /* 处理最后8个维度 */
-    for (; i < 200; i++)
-    {
-        float diff = HalfToFloat4(ax[i]) - HalfToFloat4(bx[i]);
-        distance += diff * diff;
-    }
-    
-    return distance;
 }
