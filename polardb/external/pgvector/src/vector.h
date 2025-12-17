@@ -28,3 +28,7 @@ int			vector_cmp_internal(Vector * a, Vector * b);
 #endif
 
 #endif
+
+/* SIMD-optimized versions */
+extern float VectorInnerProductSIMD(int dim, float *ax, float *bx);
+extern float VectorL2SquaredDistanceSIMD(int dim, float *ax, float *bx);
