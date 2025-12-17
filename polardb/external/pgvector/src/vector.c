@@ -21,6 +21,10 @@
 #include "utils/lsyscache.h"
 #include "utils/numeric.h"
 #include "vector.h"
+#include <immintrin.h>
+#include "vector_simd.h"
+
+/* 添加以下函数声明（放在所有函数定义之前） */
 
 #if PG_VERSION_NUM >= 160000
 #include "varatt.h"
@@ -549,17 +553,7 @@ halfvec_to_vector(PG_FUNCTION_ARGS)
 VECTOR_TARGET_CLONES static float
 VectorL2SquaredDistance(int dim, float *ax, float *bx)
 {
-	float		distance = 0.0;
-
-	/* Auto-vectorized */
-	for (int i = 0; i < dim; i++)
-	{
-		float		diff = ax[i] - bx[i];
-
-		distance += diff * diff;
-	}
-
-	return distance;
+    return VectorL2SquaredDistanceSIMD(dim, ax, bx);
 }
 
 /*
@@ -593,16 +587,11 @@ vector_l2_squared_distance(PG_FUNCTION_ARGS)
 	PG_RETURN_FLOAT8((double) VectorL2SquaredDistance(a->dim, a->x, b->x));
 }
 
+
 VECTOR_TARGET_CLONES static float
 VectorInnerProduct(int dim, float *ax, float *bx)
 {
-	float		distance = 0.0;
-
-	/* Auto-vectorized */
-	for (int i = 0; i < dim; i++)
-		distance += ax[i] * bx[i];
-
-	return distance;
+    return VectorInnerProductSIMD(dim, ax, bx);
 }
 
 /*
