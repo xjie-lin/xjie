@@ -1,7 +1,8 @@
 #include "postgres.h"
 
 #include <math.h>
-
+#include "halfvec.h"     // 添加这一行，包含 half 和 HalfVector 定义
+#include "halfutils.h"   // 添加这一行，包含 HalfvecL2SquaredDistan
 #include "access/generic_xlog.h"
 #include "catalog/pg_type.h"
 #include "catalog/pg_type_d.h"
@@ -14,6 +15,22 @@
 #include "utils/datum.h"
 #include "utils/memdebug.h"
 #include "utils/rel.h"
+
+/* SIMD优化相关定义 */
+#include <immintrin.h>
+#include <float.h>
+
+/* SIMD优化条件编译标志 */
+#ifndef USE_SIMD_OPTIMIZATION
+#define USE_SIMD_OPTIMIZATION 1
+#endif
+
+/* SIMD批量处理的大小 */
+#define SIMD_BATCH_SIZE 4
+
+#ifndef HALFUTILS_H
+extern float HalfvecL2SquaredDistanceF16c(int dim, half *ax, half *bx);
+#endif
 
 #if PG_VERSION_NUM >= 160000
 #include "varatt.h"
@@ -815,168 +832,380 @@ HnswLoadUnvisitedFromDisk(HnswElement element, HnswUnvisited * unvisited, int *u
  * Algorithm 2 from paper
  */
 List *
-HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation index, HnswSupport * support, int m, bool inserting, HnswElement skipElement, visited_hash * v, pairingheap **discarded, bool initVisited, int64 *tuples)
+HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, 
+                Relation index, HnswSupport * support, int m, bool inserting, 
+                HnswElement skipElement, visited_hash * v, pairingheap **discarded, 
+                bool initVisited, int64 *tuples)
 {
-	List	   *w = NIL;
-	pairingheap *C = pairingheap_allocate(CompareNearestCandidates, NULL);
-	pairingheap *W = pairingheap_allocate(CompareFurthestCandidates, NULL);
-	int			wlen = 0;
-	visited_hash vh;
-	ListCell   *lc2;
-	HnswNeighborArray *localNeighborhood = NULL;
-	Size		neighborhoodSize = 0;
-	int			lm = HnswGetLayerM(m, lc);
-	HnswUnvisited *unvisited = palloc(lm * sizeof(HnswUnvisited));
-	int			unvisitedLength;
-	bool		inMemory = index == NULL;
+    /* 原有变量声明保持不变... */
+    List       *w = NIL;
+    pairingheap *C = pairingheap_allocate(CompareNearestCandidates, NULL);
+    pairingheap *W = pairingheap_allocate(CompareFurthestCandidates, NULL);
+    int         wlen = 0;
+    visited_hash vh;
+    ListCell   *lc2;
+    HnswNeighborArray *localNeighborhood = NULL;
+    Size        neighborhoodSize = 0;
+    int         lm = HnswGetLayerM(m, lc);
+    HnswUnvisited *unvisited = palloc(lm * sizeof(HnswUnvisited));
+    int         unvisitedLength;
+    bool        inMemory = index == NULL;
+    
+    /* 新增变量声明（必须在代码块开头） */
+    int         vector_dim = 0;
+    half       *query_vector_data = NULL;
+    HnswElement cElement;
+    HnswSearchCandidate *c;
+    HnswSearchCandidate *f;
+    int         i;
+    int         batch_idx;
+    int         actual_idx;
+    bool        conditionMet;
+    bool        current_always_add;
+    int         simd_mask;
+    __m128      dist_vec;
+    __m128      worst_vec;
+    __m128      cmp_mask;
+    float       current_worst_distance;
+    int         simd_processed;
+    HnswElement batch_elements[4];
+    float       batch_distances[4];
+    bool        batch_valid[4];
+    Datum       element_value;
+    HalfVector *target_halfvec;
+    HnswSearchCandidate *e;
+    HnswSearchCandidate *d;
+    HnswSearchCandidate *worst_candidate;
+    HnswElement eElement;
+    double      eDistance;
+    bool        alwaysAdd;
+    
+    /* 变量声明结束，下面是实际代码 */
 
-	if (v == NULL)
-	{
-		v = &vh;
-		initVisited = true;
-	}
+    if (inMemory && q->value != (Datum) 0)
+    {
+        /* 尝试从查询向量获取维度和数据 */
+        HalfVector *query_halfvec = (HalfVector *) DatumGetPointer(q->value);
+        if (query_halfvec != NULL)
+        {
+            vector_dim = query_halfvec->dim;
+            query_vector_data = query_halfvec->x;
+        }
+    }
 
-	if (initVisited)
-	{
-		InitVisited(base, v, inMemory, ef, m);
+    if (v == NULL)
+    {
+        v = &vh;
+        initVisited = true;
+    }
 
-		if (discarded != NULL)
-			*discarded = pairingheap_allocate(CompareNearestDiscardedCandidates, NULL);
-	}
+    if (initVisited)
+    {
+        InitVisited(base, v, inMemory, ef, m);
 
-	/* Create local memory for neighborhood if needed */
-	if (inMemory)
-	{
-		neighborhoodSize = HNSW_NEIGHBOR_ARRAY_SIZE(lm);
-		localNeighborhood = palloc(neighborhoodSize);
-	}
+        if (discarded != NULL)
+            *discarded = pairingheap_allocate(CompareNearestDiscardedCandidates, NULL);
+    }
 
-	/* Add entry points to v, C, and W */
-	foreach(lc2, ep)
-	{
-		HnswSearchCandidate *sc = (HnswSearchCandidate *) lfirst(lc2);
-		bool		found;
+    /* Create local memory for neighborhood if needed */
+    if (inMemory)
+    {
+        neighborhoodSize = HNSW_NEIGHBOR_ARRAY_SIZE(lm);
+        localNeighborhood = palloc(neighborhoodSize);
+    }
 
-		if (initVisited)
-		{
-			AddToVisited(base, v, sc->element, inMemory, &found);
+    /* Add entry points to v, C, and W */
+    foreach(lc2, ep)
+    {
+        HnswSearchCandidate *sc = (HnswSearchCandidate *) lfirst(lc2);
+        bool        found;
 
-			/* OK to count elements instead of tuples */
-			if (tuples != NULL)
-				(*tuples)++;
-		}
+        if (initVisited)
+        {
+            AddToVisited(base, v, sc->element, inMemory, &found);
 
-		pairingheap_add(C, &sc->c_node);
-		pairingheap_add(W, &sc->w_node);
+            /* OK to count elements instead of tuples */
+            if (tuples != NULL)
+                (*tuples)++;
+        }
 
-		/*
-		 * Do not count elements being deleted towards ef when vacuuming. It
-		 * would be ideal to do this for inserts as well, but this could
-		 * affect insert performance.
-		 */
-		if (CountElement(skipElement, HnswPtrAccess(base, sc->element)))
-			wlen++;
-	}
+        pairingheap_add(C, &sc->c_node);
+        pairingheap_add(W, &sc->w_node);
 
-	while (!pairingheap_is_empty(C))
-	{
-		HnswSearchCandidate *c = HnswGetSearchCandidate(c_node, pairingheap_remove_first(C));
-		HnswSearchCandidate *f = HnswGetSearchCandidate(w_node, pairingheap_first(W));
-		HnswElement cElement;
+        if (CountElement(skipElement, HnswPtrAccess(base, sc->element)))
+            wlen++;
+    }
 
-		if (c->distance > f->distance)
-			break;
+    while (!pairingheap_is_empty(C))
+    {
+        c = HnswGetSearchCandidate(c_node, pairingheap_remove_first(C));
+        f = HnswGetSearchCandidate(w_node, pairingheap_first(W));
 
-		cElement = HnswPtrAccess(base, c->element);
+        if (c->distance > f->distance)
+            break;
 
-		if (inMemory)
-			HnswLoadUnvisitedFromMemory(base, cElement, unvisited, &unvisitedLength, v, lc, localNeighborhood, neighborhoodSize);
-		else
-			HnswLoadUnvisitedFromDisk(cElement, unvisited, &unvisitedLength, v, index, m, lm, lc);
+        cElement = HnswPtrAccess(base, c->element);
 
-		/* OK to count elements instead of tuples */
-		if (tuples != NULL)
-			(*tuples) += unvisitedLength;
+        if (inMemory)
+            HnswLoadUnvisitedFromMemory(base, cElement, unvisited, &unvisitedLength, v, lc, localNeighborhood, neighborhoodSize);
+        else
+            HnswLoadUnvisitedFromDisk(cElement, unvisited, &unvisitedLength, v, index, m, lm, lc);
 
-		for (int i = 0; i < unvisitedLength; i++)
-		{
-			HnswElement eElement;
-			HnswSearchCandidate *e;
-			double		eDistance;
-			bool		alwaysAdd = wlen < ef;
+        if (tuples != NULL)
+            (*tuples) += unvisitedLength;
 
-			f = HnswGetSearchCandidate(w_node, pairingheap_first(W));
+        /* ========== SIMD优化核心部分开始 ========== */
+        if (inMemory && unvisitedLength >= 4 && query_vector_data != NULL && vector_dim > 0)
+        {
+            /* SIMD批量处理模式：每次处理4个元素 */
+            simd_processed = 0;
+            
+            for (; simd_processed + 3 < unvisitedLength; simd_processed += 4)
+            {
+                /* 初始化批处理数组 */
+                batch_valid[0] = true;
+                batch_valid[1] = true;
+                batch_valid[2] = true;
+                batch_valid[3] = true;
+                
+                current_worst_distance = (float)f->distance;
+                
+                /* 1. 收集本批次的4个元素并检查有效性 */
+                for (batch_idx = 0; batch_idx < 4; batch_idx++)
+                {
+                    actual_idx = simd_processed + batch_idx;
+                    batch_elements[batch_idx] = unvisited[actual_idx].element;
+                    
+                    /* 基本有效性检查 */
+                    if (batch_elements[batch_idx] == NULL || 
+                        batch_elements[batch_idx]->level < lc)
+                    {
+                        batch_valid[batch_idx] = false;
+                        batch_distances[batch_idx] = FLT_MAX;
+                        continue;
+                    }
+                    
+                    /* 检查是否被跳过（vacuum场景） */
+                    if (skipElement != NULL && 
+                        batch_elements[batch_idx]->blkno == skipElement->blkno && 
+                        batch_elements[batch_idx]->offno == skipElement->offno)
+                    {
+                        batch_valid[batch_idx] = false;
+                        batch_distances[batch_idx] = FLT_MAX;
+                    }
+                }
+                
+                /* 2. 批量计算4个距离（核心优化） */
+                for (batch_idx = 0; batch_idx < 4; batch_idx++)
+                {
+                    if (!batch_valid[batch_idx])
+                        continue;
+                        
+                    /* 获取目标向量数据 */
+                    element_value = HnswGetValue(base, batch_elements[batch_idx]);
+                    if (element_value == (Datum) 0)
+                    {
+                        batch_valid[batch_idx] = false;
+                        batch_distances[batch_idx] = FLT_MAX;
+                        continue;
+                    }
+                    
+                    target_halfvec = (HalfVector *) DatumGetPointer(element_value);
+                    if (target_halfvec == NULL || target_halfvec->dim != vector_dim)
+                    {
+                        batch_valid[batch_idx] = false;
+                        batch_distances[batch_idx] = FLT_MAX;
+                        continue;
+                    }
+                    
+                    /* 调用已优化的SIMD距离函数 */
+                    batch_distances[batch_idx] = HalfvecL2SquaredDistance(
+                        vector_dim, 
+                        query_vector_data, 
+                        target_halfvec->x
+                    );
+                }
+                
+                /* 3. SIMD批量比较（一次性比较4个距离） */
+                dist_vec = _mm_loadu_ps(batch_distances);
+                worst_vec = _mm_set1_ps(current_worst_distance);
+                cmp_mask = _mm_cmplt_ps(dist_vec, worst_vec);
+                
+                /* 获取比较结果的位掩码 */
+                simd_mask = _mm_movemask_ps(cmp_mask);
+                
+                /* 4. 处理本批次符合条件的元素 */
+                current_always_add = (wlen < ef);
+                
+                for (batch_idx = 0; batch_idx < 4; batch_idx++)
+                {
+                    if (!batch_valid[batch_idx])
+                        continue;
+                    
+                    /* 判断该元素是否应该加入候选集 */
+                    conditionMet = (simd_mask & (1 << batch_idx)) != 0;
+                    
+                    if (!conditionMet && !current_always_add)
+                    {
+                        /* 添加到丢弃队列（如果存在） */
+                        if (discarded != NULL)
+                        {
+                            e = HnswInitSearchCandidate(
+                                base, 
+                                batch_elements[batch_idx], 
+                                batch_distances[batch_idx]
+                            );
+                            pairingheap_add(*discarded, &e->w_node);
+                        }
+                        continue;
+                    }
+                    
+                    /* 创建新的搜索候选 */
+                    e = HnswInitSearchCandidate(
+                        base, 
+                        batch_elements[batch_idx], 
+                        batch_distances[batch_idx]
+                    );
+                    
+                    /* 添加到候选堆 */
+                    pairingheap_add(C, &e->c_node);
+                    pairingheap_add(W, &e->w_node);
+                    
+                    /* 更新计数器（排除跳过的元素） */
+                    if (CountElement(skipElement, batch_elements[batch_idx]))
+                    {
+                        wlen++;
+                        
+                        /* 如果超过ef，移除最差的候选 */
+                        if (wlen > ef)
+                        {
+                            worst_candidate = 
+                                HnswGetSearchCandidate(w_node, pairingheap_remove_first(W));
+                            
+                            if (discarded != NULL)
+                                pairingheap_add(*discarded, &worst_candidate->w_node);
+                        }
+                    }
+                }
+            }
+            
+            /* 5. 处理剩余的不足4个元素（使用标量处理） */
+            for (i = simd_processed; i < unvisitedLength; i++)
+            {
+                eElement = unvisited[i].element;
+                alwaysAdd = wlen < ef;
+                
+                /* 标量距离计算 */
+                eDistance = GetElementDistance(base, eElement, q, support);
+                
+                /* 标量条件检查 */
+                if (eElement == NULL || !(eDistance < f->distance || alwaysAdd))
+                {
+                    if (discarded != NULL)
+                    {
+                        e = HnswInitSearchCandidate(base, eElement, eDistance);
+                        pairingheap_add(*discarded, &e->w_node);
+                    }
+                    continue;
+                }
+                
+                if (eElement->level < lc)
+                    continue;
+                
+                /* 添加到候选堆 */
+                e = HnswInitSearchCandidate(base, eElement, eDistance);
+                pairingheap_add(C, &e->c_node);
+                pairingheap_add(W, &e->w_node);
+                
+                if (CountElement(skipElement, eElement))
+                {
+                    wlen++;
+                    
+                    if (wlen > ef)
+                    {
+                        d = HnswGetSearchCandidate(w_node, pairingheap_remove_first(W));
+                        if (discarded != NULL)
+                            pairingheap_add(*discarded, &d->w_node);
+                    }
+                }
+            }
+        }
+        else
+        {
+            /* ========== 原始标量处理逻辑 ========== */
+            for (i = 0; i < unvisitedLength; i++)
+            {
+                eElement = unvisited[i].element;
+                alwaysAdd = wlen < ef;
 
-			if (inMemory)
-			{
-				eElement = unvisited[i].element;
-				eDistance = GetElementDistance(base, eElement, q, support);
-			}
-			else
-			{
-				ItemPointer indextid = &unvisited[i].indextid;
-				BlockNumber blkno = ItemPointerGetBlockNumber(indextid);
-				OffsetNumber offno = ItemPointerGetOffsetNumber(indextid);
+                f = HnswGetSearchCandidate(w_node, pairingheap_first(W));
 
-				/* Avoid any allocations if not adding */
-				eElement = NULL;
-				HnswLoadElementImpl(blkno, offno, &eDistance, q, index, support, inserting, alwaysAdd || discarded != NULL ? NULL : &f->distance, &eElement);
+                if (inMemory)
+                {
+                    eDistance = GetElementDistance(base, eElement, q, support);
+                }
+                else
+                {
+                    ItemPointer indextid = &unvisited[i].indextid;
+                    BlockNumber blkno = ItemPointerGetBlockNumber(indextid);
+                    OffsetNumber offno = ItemPointerGetOffsetNumber(indextid);
 
-				if (eElement == NULL)
-					continue;
-			}
+                    eElement = NULL;
+                    HnswLoadElementImpl(blkno, offno, &eDistance, q, index, support,
+                                       inserting, alwaysAdd || discarded != NULL ? NULL : &f->distance,
+                                       &eElement);
 
-			if (eElement == NULL || !(eDistance < f->distance || alwaysAdd))
-			{
-				if (discarded != NULL)
-				{
-					/* Create a new candidate */
-					e = HnswInitSearchCandidate(base, eElement, eDistance);
-					pairingheap_add(*discarded, &e->w_node);
-				}
+                    if (eElement == NULL)
+                        continue;
+                }
 
-				continue;
-			}
+                if (eElement == NULL || !(eDistance < f->distance || alwaysAdd))
+                {
+                    if (discarded != NULL)
+                    {
+                        e = HnswInitSearchCandidate(base, eElement, eDistance);
+                        pairingheap_add(*discarded, &e->w_node);
+                    }
+                    continue;
+                }
 
-			/* Make robust to issues */
-			if (eElement->level < lc)
-				continue;
+                if (eElement->level < lc)
+                    continue;
 
-			/* Create a new candidate */
-			e = HnswInitSearchCandidate(base, eElement, eDistance);
-			pairingheap_add(C, &e->c_node);
-			pairingheap_add(W, &e->w_node);
+                e = HnswInitSearchCandidate(base, eElement, eDistance);
+                pairingheap_add(C, &e->c_node);
+                pairingheap_add(W, &e->w_node);
 
-			/*
-			 * Do not count elements being deleted towards ef when vacuuming.
-			 * It would be ideal to do this for inserts as well, but this
-			 * could affect insert performance.
-			 */
-			if (CountElement(skipElement, eElement))
-			{
-				wlen++;
+                if (CountElement(skipElement, eElement))
+                {
+                    wlen++;
 
-				/* No need to decrement wlen */
-				if (wlen > ef)
-				{
-					HnswSearchCandidate *d = HnswGetSearchCandidate(w_node, pairingheap_remove_first(W));
+                    if (wlen > ef)
+                    {
+                        d = HnswGetSearchCandidate(w_node, pairingheap_remove_first(W));
+                        if (discarded != NULL)
+                            pairingheap_add(*discarded, &d->w_node);
+                    }
+                }
+            }
+        }
+        /* ========== SIMD优化核心部分结束 ========== */
+    }
 
-					if (discarded != NULL)
-						pairingheap_add(*discarded, &d->w_node);
-				}
-			}
-		}
-	}
+    /* Add each element of W to w */
+    while (!pairingheap_is_empty(W))
+    {
+        HnswSearchCandidate *sc = HnswGetSearchCandidate(w_node, pairingheap_remove_first(W));
+        w = lappend(w, sc);
+    }
 
-	/* Add each element of W to w */
-	while (!pairingheap_is_empty(W))
-	{
-		HnswSearchCandidate *sc = HnswGetSearchCandidate(w_node, pairingheap_remove_first(W));
+    /* 清理临时分配的内存 */
+    if (localNeighborhood != NULL)
+        pfree(localNeighborhood);
+    
+    pfree(unvisited);
 
-		w = lappend(w, sc);
-	}
-
-	return w;
+    return w;
 }
 
 /*
